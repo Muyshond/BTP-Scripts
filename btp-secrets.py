@@ -11,7 +11,7 @@ import argparse
 import base64
 import csv
 import json
-import re
+import os
 import shutil
 import subprocess
 import sys
@@ -26,7 +26,6 @@ COLUMNS = [
     "secret", "created",
 ]
 
-TECH_USER_PATTERN = r"^(tu|tech|svc|srv|sys|api|int|cpi|rfc|batch|job)[-_.]|^sb-|!b\d+$"
 
 WARNINGS = []
 
@@ -38,10 +37,10 @@ def warn(msg):
 
 # --------------------------------------------------------------------------- helpers
 
-def run_json(cmd):
+def run_json(cmd, env=None):
     """Run a CLI command and parse JSON output. Returns None on failure."""
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
     except FileNotFoundError:
         return None
     except subprocess.TimeoutExpired:
@@ -71,7 +70,7 @@ def as_list(data):
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
-        for k in ("items", "value", "resources", "users"):
+        for k in ("items", "value", "resources", "users", "environmentInstances"):
             if isinstance(data.get(k), list):
                 return data[k]
     return []
@@ -180,8 +179,7 @@ def secret_labels(fields):
 
 
 def unauth(subaccount, what):
-    """Row that marks something we could not read (usually: no authorization)."""
-    warn(f"Unauthorized: {what} in {subaccount}")
+    warn(f"Most likely unauthorized: {what} in {subaccount}")
     return row(subaccount=subaccount, type="unauthorized", linked_to=what)
 
 
@@ -229,56 +227,56 @@ def collect_service_manager(sa):
     return rows, dest_key
 
 
-def is_technical(name, pattern):
-    return "@" not in name or bool(re.search(pattern, name, re.IGNORECASE))
-
-
-def idp_origins(sa):
-    """sap.default + all IdPs (trust configurations) of the subaccount, like btp-user-access.ps1."""
-    origins = ["sap.default"]
-    if sa:
-        for t in as_list(btp("list", "security/trust", "--subaccount", sa["guid"])):
-            o = isinstance(t, dict) and (t.get("originKey") or t.get("origin"))
-            if o and o not in origins:
-                origins.append(o)
-    return origins
-
-
-def collect_users(sa, pattern, all_users=False):
-    scope = ["--subaccount", sa["guid"]] if sa else []
-    rows = []
-    for origin in idp_origins(sa):
-        users = btp("list", "security/user", *scope, "--of-idp", origin)
-        if users is None:
-            rows.append(unauth(sa["name"] if sa else "(global account)", f"users of IdP: {origin}"))
-            continue
-        users = as_list(users)
-        n_tech = 0
-        for u in users:
-            if isinstance(u, str):
-                name = u
-            else:
-                name = u.get("username") or u.get("userName") or u.get("email") or u.get("id", "")
-            technical = is_technical(name, pattern)
-            n_tech += technical
-            if not (technical or all_users):
-                continue
-            rows.append(row(subaccount=sa["name"] if sa else "(global account)",
-                            type="technical user" if technical else "user",
-                            name=name, client_id_or_user=name, linked_to=f"IdP: {origin}"))
-        print(f"    IdP '{origin}': {len(users)} users, {n_tech} technical")
-    return rows
-
-
 # --------------------------------------------------------------------------- Cloud Foundry
 
 CF = shutil.which("cf8") or shutil.which("cf")
 
 
-def cf_get_all(path):
+def cf_environments(sa):
+    """CF orgs of a subaccount, from its environment instances: (envs, unauthorized rows)."""
+    data = btp("list", "accounts/environment-instance", "--subaccount", sa["guid"])
+    if data is None:
+        return [], [unauth(sa["name"], "environment instances")]
+    envs = []
+    for e in as_list(data):
+        if e.get("environmentType") != "cloudfoundry":
+            continue
+        labels = e.get("labels") or {}
+        if isinstance(labels, str):
+            try:
+                labels = json.loads(labels)
+            except ValueError:
+                labels = {}
+        labels = {k.rstrip(":").strip().lower(): v for k, v in labels.items()}  # "API Endpoint:" -> "api endpoint"
+        if labels.get("api endpoint"):
+            envs.append({"subaccount": sa["name"], "api": labels["api endpoint"].rstrip("/"),
+                         "org_guid": labels.get("org id") or e.get("platformId"),
+                         "org_name": labels.get("org name") or e.get("name", "")})
+    return envs, []
+
+
+def cf_env(api):
+    """Separate cf config per API endpoint, so logins are kept between runs
+    and the user's own cf target is not touched."""
+    home = os.path.join(os.path.expanduser("~"), ".btp-secrets", "cf", urllib.parse.urlparse(api).hostname or "cf")
+    os.makedirs(home, exist_ok=True)
+    return {**os.environ, "CF_HOME": home}
+
+
+def cf_login(api, env):
+    def ok():  # cf oauth-token also fails on an expired token
+        return subprocess.run([CF, "oauth-token"], capture_output=True, env=env).returncode == 0
+    if ok():
+        return True
+    print(f"Not logged in to {api}, starting 'cf login --sso' (org/space selection can be skipped) ...")
+    subprocess.run([CF, "login", "--sso", "-a", api], env=env)  # interactive: do not capture
+    return ok()
+
+
+def cf_get_all(path, env):
     items, nxt = [], path
     while nxt:
-        data = run_json([CF, "curl", nxt])
+        data = run_json([CF, "curl", nxt], env=env)
         if not isinstance(data, dict):
             break
         if data.get("errors"):
@@ -290,40 +288,58 @@ def cf_get_all(path):
     return items
 
 
-def collect_cf():
-    print("Cloud Foundry (current cf login) ...")
-    if not CF:
-        warn("cf CLI not found; skipping Cloud Foundry.")
-        return []
-    if subprocess.run([CF, "oauth-token"], capture_output=True).returncode != 0:  # also fails on an expired token
-        warn("Not logged in to cf ('cf login --sso -a ...'); skipping Cloud Foundry.")
-        return []
-    orgs = {o["guid"]: o["name"] for o in cf_get_all("/v3/organizations?per_page=5000")}
-    spaces = {}
-    for s in cf_get_all("/v3/spaces?per_page=5000"):
-        org_guid = s["relationships"]["organization"]["data"]["guid"]
-        spaces[s["guid"]] = (s["name"], orgs.get(org_guid, org_guid))
-    instances = {}
-    for i in cf_get_all("/v3/service_instances?per_page=5000"):
-        sp = i["relationships"]["space"]["data"]["guid"]
-        instances[i["guid"]] = (i["name"], sp)
-    apps = {a["guid"]: a["name"] for a in cf_get_all("/v3/apps?per_page=5000")}
+def collect_cf_api(api, envs):
+    """Service keys and app bindings of the given orgs (all on one API endpoint)."""
+    env = cf_env(api)
+    if not cf_login(api, env):
+        return [unauth(e["subaccount"], f"cf org {e['org_name']} ({api})") for e in envs]
 
-    rows = []
-    for b in cf_get_all("/v3/service_credential_bindings?per_page=5000"):
+    by_org = {e["org_guid"]: e for e in envs}
+    visible = {o["guid"] for o in cf_get_all(f"/v3/organizations?guids={','.join(by_org)}&per_page=5000", env)}
+    rows = [unauth(e["subaccount"], f"cf org {e['org_name']} (not an org member?)")
+            for g, e in by_org.items() if g not in visible]
+
+    spaces = {}
+    for sp in cf_get_all(f"/v3/spaces?organization_guids={','.join(visible)}&per_page=5000", env) if visible else []:
+        spaces[sp["guid"]] = (sp["name"], by_org[sp["relationships"]["organization"]["data"]["guid"]])
+    instances = {}
+    for i in cf_get_all("/v3/service_instances?per_page=5000", env):
+        sp = i["relationships"]["space"]["data"]["guid"]
+        if sp in spaces:
+            instances[i["guid"]] = (i["name"], sp)
+    apps = {a["guid"]: a["name"] for a in cf_get_all("/v3/apps?per_page=5000", env)}
+
+    for b in cf_get_all("/v3/service_credential_bindings?per_page=5000", env):
         rel = b.get("relationships", {})
         inst_guid = ((rel.get("service_instance") or {}).get("data") or {}).get("guid")
+        if inst_guid not in instances:
+            continue  # org not linked to one of our subaccounts
         app_guid = ((rel.get("app") or {}).get("data") or {}).get("guid")
-        inst_name, space_guid = instances.get(inst_guid, (inst_guid, ""))
-        space_name, org_name = spaces.get(space_guid, ("", ""))
+        inst_name, space_guid = instances[inst_guid]
+        space_name, org = spaces[space_guid]
         is_key = b.get("type") == "key"
-        rows.append(row(cf_org=org_name, cf_space=space_name,
+        rows.append(row(subaccount=org["subaccount"], cf_org=org["org_name"], cf_space=space_name,
                         type="cf-service-key" if is_key else "cf-app-binding",
                         name=b.get("name") or (apps.get(app_guid, app_guid) if app_guid else ""),
                         id=b.get("guid"),
                         linked_to=inst_name,
                         secret="credentials",
                         created=b.get("created_at")))
+    print(f"    {len(rows)} row(s)")
+    return rows
+
+
+def collect_cf(envs):
+    if not CF:
+        warn("cf CLI not found; skipping Cloud Foundry.")
+        return []
+    by_api = {}
+    for e in envs:
+        by_api.setdefault(e["api"], []).append(e)
+    rows = []
+    for api, api_envs in by_api.items():
+        print(f"Cloud Foundry {api}: {len(api_envs)} org(s) ...")
+        rows += collect_cf_api(api, api_envs)
     return rows
 
 
@@ -389,17 +405,13 @@ def collect_destinations(sa, key):
 # --------------------------------------------------------------------------- main
 
 def main():
-    ap = argparse.ArgumentParser(description="Collect secrets and technical users on SAP BTP")
+    ap = argparse.ArgumentParser(description="Collect service keys, client IDs and secret types on SAP BTP")
     ap.add_argument("-o", "--output", default=f"btp_inventory_{datetime.now():%Y%m%d_%H%M}.csv")
     ap.add_argument("--subaccount", action="append", help="GUID, subdomain or name (repeatable)")
     ap.add_argument("--no-cf", action="store_true", help="skip Cloud Foundry")
     ap.add_argument("--destinations", metavar="JSON",
                     help="optional: mapping subaccount -> destination service key file, for subaccounts "
                          "where the script finds no Destination service key itself")
-    ap.add_argument("--no-users", action="store_true", help="skip users")
-    ap.add_argument("--all-users", action="store_true", help="also include personal users (type 'user')")
-    ap.add_argument("--tech-pattern", default=TECH_USER_PATTERN,
-                    help="regex that marks a user as technical (besides: no '@' in the name)")
     args = ap.parse_args()
 
     dest_map = {}
@@ -414,15 +426,15 @@ def main():
     for sa in subaccounts: 
         print(sa.get("name"))
 
-    if not args.no_users:
-        rows += collect_users(None, args.tech_pattern, args.all_users)
-
+    cf_envs = []
     for i, sa in enumerate(subaccounts, 1):
         print(f"[{i}/{len(subaccounts)}] {sa['path']} / {sa['name']} ({sa['region']})")
         sm_rows, dest_key = collect_service_manager(sa)
         rows += sm_rows
-        if not args.no_users:
-            rows += collect_users(sa, args.tech_pattern, args.all_users)
+        if not args.no_cf:
+            envs, unauth_rows = cf_environments(sa)
+            cf_envs += envs
+            rows += unauth_rows
         dest_key = dest_map.get(sa["guid"]) or dest_map.get(sa["subdomain"]) or dest_map.get(sa["name"]) or dest_key
         if dest_key:
             rows += collect_destinations(sa, dest_key)
@@ -430,7 +442,7 @@ def main():
             print("    (no Destination service key found: skipping destinations)")
 
     if not args.no_cf:
-        rows += collect_cf()
+        rows += collect_cf(cf_envs)
 
     with open(args.output, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.DictWriter(f, fieldnames=COLUMNS, delimiter=";")
