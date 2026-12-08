@@ -179,11 +179,20 @@ def secret_labels(fields):
     return ", ".join(labels)
 
 
+def unauth(subaccount, what):
+    """Row that marks something we could not read (usually: no authorization)."""
+    warn(f"Unauthorized: {what} in {subaccount}")
+    return row(subaccount=subaccount, type="unauthorized", linked_to=what)
+
+
 def collect_service_manager(sa):
     rows = []
 
     def sm_list(kind):
-        return as_list(btp("list", f"services/{kind}", "--subaccount", sa["guid"]))
+        data = btp("list", f"services/{kind}", "--subaccount", sa["guid"])
+        if data is None:
+            rows.append(unauth(sa["name"], f"service {kind}s"))
+        return as_list(data)
 
     offerings = {o.get("id"): o.get("name") for o in sm_list("offering")}
     plans = {p.get("id"): (p.get("name"), offerings.get(p.get("service_offering_id"), ""))
@@ -241,7 +250,7 @@ def collect_users(sa, pattern, all_users=False):
     for origin in idp_origins(sa):
         users = btp("list", "security/user", *scope, "--of-idp", origin)
         if users is None:
-            warn(f"Could not list users of IdP '{origin}' in {sa['name'] if sa else 'global account'}")
+            rows.append(unauth(sa["name"] if sa else "(global account)", f"users of IdP: {origin}"))
             continue
         users = as_list(users)
         n_tech = 0
@@ -345,7 +354,7 @@ def collect_destinations(sa, key):
                         data=b"grant_type=client_credentials")["access_token"]
     except Exception as e:  # noqa: BLE001
         warn(f"Destination token for {sa['name']} failed: {e}")
-        return rows
+        return [unauth(sa["name"], "destinations")]
 
     hdr = {"Authorization": f"Bearer {tok}"}
     api = key["uri"].rstrip("/") + "/destination-configuration/v1"
@@ -356,6 +365,7 @@ def collect_destinations(sa, key):
             return http_json(f"{api}/{path}", headers=hdr)
         except Exception as e:  # noqa: BLE001
             warn(f"{path} for {sa['name']}: {e}")
+            rows.append(unauth(sa["name"], path))
             return []
 
     for level in ("subaccount", "instance"):
